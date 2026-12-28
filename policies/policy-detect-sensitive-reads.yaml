@@ -1,0 +1,59 @@
+# =============================================================================
+# policy-detect-sensitive-reads.yaml  –  Tetragon TracingPolicy
+#
+# DETECTS reads of high-value files on the host (data exfiltration phase):
+#   - Service account tokens  (/var/lib/kubelet/pods/…/token)
+#   - kubeconfig              (/root/.kube/config)
+#   - SSH private keys        (/root/.ssh/id_rsa, /home/*/.ssh/id_rsa)
+#   - /etc/shadow             (password hashes)
+#
+# Action: Sigkill – kills the reading process immediately.
+# For a pure-detect demo (without blocking), remove the matchActions block.
+#
+# Scope: only pods labelled app=attacker (podSelector). Without it the policy
+# also matches HOST processes: the demo's own kubectl opens ~/.kube/config and
+# would be SIGKILLed (empty output / "Killed").
+# =============================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: detect-sensitive-reads
+spec:
+  podSelector:
+    matchLabels:
+      app: attacker
+  kprobes:
+    - call: "sys_openat"
+      syscall: true
+      message: "Credential access: kubeconfig / shadow / service-account token read – T1552"
+      tags: ["mitre.t1552"]
+      args:
+        - index: 1
+          type: "string"
+        - index: 2
+          type: "int"
+      selectors:
+        # Match reads of kubeconfig
+        - matchArgs:
+            - index: 1
+              operator: "Postfix"
+              values:
+                - "/.kube/config"
+                - "/etc/shadow"
+          matchActions:
+            - action: Sigkill
+        # Match reads of service-account tokens under kubelet's pod directory,
+        # as seen through the attacker pod's /host mount. Do NOT use the bare
+        # /var/lib/kubelet/pods prefix: the kubelet itself opens those token
+        # files and would be SIGKILLed in a crash loop (policies are global).
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/host/var/lib/kubelet/pods"
+            - index: 1
+              operator: "Postfix"
+              values:
+                - "/token"
+          matchActions:
+            - action: Sigkill

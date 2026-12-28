@@ -1,0 +1,37 @@
+# =============================================================================
+# policy-detect-nsenter.yaml  –  Tetragon TracingPolicy
+#
+# DETECTS (and optionally KILLS) any process that calls the nsenter binary.
+# nsenter is the primary tool used to escape container namespaces when an
+# attacker has CAP_SYS_ADMIN + hostPID.
+#
+# Action: Sigkill  → Tetragon sends SIGKILL in-kernel before the syscall
+#                    can complete. The escape attempt is blocked immediately.
+#
+# Scope: only pods labelled app=attacker (podSelector), so host processes are
+# never touched.
+# =============================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: detect-nsenter
+spec:
+  podSelector:
+    matchLabels:
+      app: attacker
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      message: "Container escape attempt (nsenter) – T1611"
+      tags: ["mitre.t1611"]
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/nsenter"
+          matchActions:
+            - action: Sigkill

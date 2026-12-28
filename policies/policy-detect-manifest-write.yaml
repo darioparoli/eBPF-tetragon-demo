@@ -1,0 +1,49 @@
+# =============================================================================
+# policy-detect-manifest-write.yaml  –  Tetragon TracingPolicy
+#
+# DETECTS writes to /etc/kubernetes/manifests/ on the host.
+# This is the static-pod injection technique: by writing a manifest there the
+# attacker creates a pod that is started by kubelet but is NEVER registered
+# with the API server, making it invisible to kubectl.
+#
+# How this works:
+#   - We hook the sys_openat syscall and match on the O_WRONLY|O_CREAT flags
+#     targeting paths under /etc/kubernetes/manifests.
+#   - On match, Tetragon generates a process_kprobe event visible in logs.
+#   - Action: Sigkill → kills the writing process immediately in-kernel.
+#   - The attacker pod sees the node FS under /host, so the path is matched
+#     both as /host/etc/kubernetes/manifests and /etc/kubernetes/manifests.
+#   - Scope: only pods labelled app=attacker (podSelector), so host processes
+#     are never touched.
+# =============================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: detect-manifest-write
+spec:
+  podSelector:
+    matchLabels:
+      app: attacker
+  kprobes:
+    - call: "sys_openat"
+      syscall: true
+      message: "Static pod injection: write to kubelet manifests dir – T1053.007 / T1610"
+      tags: ["mitre.t1053", "mitre.t1610"]
+      args:
+        - index: 1          # filename argument
+          type: "string"
+        - index: 2          # flags argument (O_WRONLY=1, O_RDWR=2, O_CREAT=64)
+          type: "int"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/kubernetes/manifests"
+                - "/host/etc/kubernetes/manifests"
+            - index: 2
+              operator: "Mask"
+              values:
+                - "1"       # O_WRONLY flag
+          matchActions:
+            - action: Sigkill

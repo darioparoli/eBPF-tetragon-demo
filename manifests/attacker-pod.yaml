@@ -1,0 +1,41 @@
+# =============================================================================
+# attacker-pod.yaml
+# A privileged pod that simulates what an attacker gains after RCE +
+# privilege escalation inside the cluster.
+#
+# Key misconfigurations that make the escape possible:
+#   - privileged: true          → full CAP_SYS_ADMIN + all capabilities
+#   - hostPID: true             → sees every process on the host
+#   - hostNetwork: true         → shares the host network namespace
+#   - hostPath volume mounts    → direct read/write access to the host FS
+#
+# In the real world these come from an overly permissive PodSecurityPolicy /
+# missing Pod Security Admission controller.
+# =============================================================================
+apiVersion: v1
+kind: Pod
+metadata:
+  name: attacker
+  namespace: demo
+  labels:
+    app: attacker
+spec:
+  hostPID: true
+  hostNetwork: true
+  restartPolicy: Never
+  containers:
+    - name: attacker
+      image: ubuntu:22.04
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      securityContext:
+        privileged: true
+      volumeMounts:
+        # Mount the host root FS at /host so we can write to it
+        - name: host-root
+          mountPath: /host
+  volumes:
+    - name: host-root
+      hostPath:
+        path: /
+        type: Directory

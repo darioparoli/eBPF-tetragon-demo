@@ -1,0 +1,27 @@
+# =============================================================================
+# backdoor-static-pod.yaml
+# This is the PAYLOAD that gets dropped into /etc/kubernetes/manifests on
+# the host by the attacker script.
+#
+# Key stealth property: Kubernetes kubelet picks it up and runs it, but
+# because it was never sent through the API server, it is INVISIBLE to:
+#   kubectl get pods --all-namespaces
+#   kubectl get pods -n kube-system
+# It only appears if you look inside /etc/kubernetes/manifests on the node.
+#
+# We use a harmless "nc" listener as the backdoor payload (no real C2 needed
+# for the demo – the point is demonstrating the write event detection).
+# =============================================================================
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backdoor
+  # Using a non-existent namespace makes it even harder to find via API.
+  namespace: ghost
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  containers:
+    - name: backdoor
+      image: busybox:1.36
+      command: ["sh", "-c", "echo 'Backdoor active'; sleep infinity"]

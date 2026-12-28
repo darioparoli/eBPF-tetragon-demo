@@ -1,0 +1,50 @@
+# =============================================================================
+# vuln-app.yaml
+# Deploys the deliberately vulnerable Flask application.
+# The pod has NO extra privileges – it is a normal, unprivileged workload.
+# The "vulnerability" is purely at the application layer (the /exec endpoint).
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vuln-app
+  namespace: demo
+  labels:
+    app: vuln-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vuln-app
+  template:
+    metadata:
+      labels:
+        app: vuln-app
+    spec:
+      containers:
+        - name: vuln-app
+          image: vuln-app:demo
+          imagePullPolicy: Never   # loaded via kind load
+          ports:
+            - containerPort: 8080
+          # No securityContext overrides → runs as root (default for demo clarity)
+          # In production: always set runAsNonRoot: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vuln-app
+  namespace: demo
+spec:
+  type: NodePort
+  selector:
+    app: vuln-app
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080
