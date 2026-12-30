@@ -1,47 +1,62 @@
 #!/usr/bin/env bash
-# =============================================================================
-# watch-events.sh  –  Human-readable Tetragon event viewer (demo helper)
-#
-# Run this in the SECOND terminal during the demo. It reads the raw JSON events
-# exported by Tetragon and keeps only what matters for the story:
-#   EXEC     a process started inside the 'demo' namespace   (observability)
-#   BLOCKED  a TracingPolicy matched and SIGKILLed the caller (enforcement)
-# Noise (kube-system, runc helper processes, process exits) is dropped.
-#
-# Usage:  ./scripts/watch-events.sh            live stream (Ctrl-C to stop)
-#         ./scripts/watch-events.sh --replay   print past events and exit
-#         add --hits to show only policy hits (BLOCKED lines)
-# =============================================================================
-set -uo pipefail
+set -euo pipefail
 
-REPLAY=false; HITS=false
-for a in "$@"; do
-  case "$a" in
-    --replay) REPLAY=true ;;
-    --hits)   HITS=true ;;
-    *) echo "unknown option: $a" >&2; exit 1 ;;
+replay=false hits=false color=false
+[[ -t 1 && -z ${NO_COLOR:-} ]] && color=true
+for arg in "$@"; do
+  case "$arg" in
+    --replay) replay=true ;;
+    --hits) hits=true ;;
+    -h|--help)
+      echo "Usage: $0 [--hits] [--replay]"
+      echo "Follow new events via gRPC. --hits hides EXEC. --replay reads retained exporter logs."
+      exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
 
-if $REPLAY; then LOG_ARGS=(--tail=20000); else LOG_ARGS=(-f --tail=0); fi
+events() {
+  local kube=(kubectl --context kind-tetragon-demo -n kube-system)
+  if $replay; then
+    "${kube[@]}" logs ds/tetragon -c export-stdout --tail=20000
+  else
+    local types=(-e PROCESS_KPROBE)
+    if ! $hits; then types+=(-e PROCESS_EXEC); fi
+    echo "Following new Tetragon events via gRPC (Ctrl-C to stop)" >&2
+    "${kube[@]}" exec ds/tetragon -c tetragon -- tetra getevents -o json "${types[@]}"
+  fi
+}
 
-JQ_FILTER='
-  def short: if length > 90 then .[0:90] + "…" else . end;
-  def c(code; s): "\u001b[" + code + "m" + s + "\u001b[0m";
-  if (.process_exec.process.pod.namespace == "demo") and ($hits | not) then
-    .process_exec.process as $p
-    | select($p.binary != "/proc/self/fd/6")
-    | c("32"; "\(.time[11:19])  EXEC     ")
-      + "\($p.pod.name)  \($p.binary) \(($p.arguments // "") | short)"
-  elif .process_kprobe.process.pod.namespace == "demo" then
-    .process_kprobe as $k
-    | (if $k.action == "KPROBE_ACTION_SIGKILL" then c("1;31"; "BLOCKED  ") else c("1;33"; "ALERT    ") end) as $tag
-    | "\(.time[11:19])  " + $tag
-      + "\($k.process.pod.name)  \($k.process.binary)  "
-      + "\($k.function_name | sub("__x64_sys_"; ""))(\(($k.args[0].string_arg // "") | short))\n"
-      + "          ↳ " + c("36"; "\($k.policy_name)") + ": \($k.message // "")"
-  else empty end
+events | jq -r --unbuffered --argjson hits "$hits" --argjson color "$color" '
+  def short:
+    tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; " ")
+    | if length > 90 then .[:90] + "…" else . end;
+  def paint(code):
+    if $color then "\u001b[" + code + "m" + . + "\u001b[0m" else . end;
+  def action:
+    (. // "UNKNOWN") | tostring | ltrimstr("KPROBE_ACTION_")
+    | ({"0":"UNKNOWN","1":"POST","3":"SIGKILL","5":"OVERRIDE","10":"SIGNAL"}[.] // .)
+    | short;
+  def demo_policy:
+    . == "detect-nsenter" or . == "detect-manifest-write" or . == "detect-sensitive-reads";
+
+  ((.time // "")[11:19] | if . == "" then "--:--:--" else short end) as $time
+  | if .process_kprobe then
+      .process_kprobe as $k
+      | $k.process.pod.namespace as $ns
+      | select($ns == "demo" or ((($ns // "") == "") and ($k.policy_name | demo_policy)))
+      | ($k.action | action) as $action
+      | ($k.return_action | action) as $ret
+      | ($k.args[0].string_arg // $k.args[0].file_arg.path // "?") as $target
+      | "\($time)  \($action | paint(if . == "SIGKILL" or . == "SIGNAL" then "1;31" else "1;33" end))"
+        + (if $ret == "UNKNOWN" then "" else "  return=\($ret)" end)
+        + "  \($k.policy_name // "unknown" | short | paint("36"))"
+        + "  ns=\(if ($ns // "") == "" then "unknown" else $ns end)"
+        + "  pod=\($k.process.pod.name // "?" | short)  \($k.process.binary // "?" | short)"
+        + "\n          ↳ \($k.function_name // "?" | short)(\($target | short))  \($k.message // "" | short)"
+    elif ($hits | not) and .process_exec.process.pod.namespace == "demo" then
+      .process_exec.process as $p
+      | select($p.binary != "/proc/self/fd/6")
+      | "\($time)  \("EXEC" | paint("32"))  \($p.pod.name | short)  \($p.binary | short) \($p.arguments // "" | short)"
+    else empty end
 '
-
-kubectl logs -n kube-system ds/tetragon -c export-stdout "${LOG_ARGS[@]}" 2>/dev/null \
-  | jq -r --unbuffered --argjson hits "$HITS" "$JQ_FILTER"

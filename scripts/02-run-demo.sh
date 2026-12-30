@@ -9,7 +9,7 @@
 #   --with-defense   Apply Tetragon policies BEFORE the attack so the
 #                    audience sees the detection/blocking in action.
 #   (default)        Run the attack first, THEN apply policies and re-run
-#                    step 3 & 4 to show the difference.
+#                    steps 3, 4 & 5 to show the difference.
 # =============================================================================
 set -uo pipefail
 
@@ -73,14 +73,16 @@ if $WITH_DEFENSE; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
-section "PHASE 1 – ATTACK (without Tetragon policies active)"
+if $WITH_DEFENSE; then
+  section "PHASE 1 – ATTACK (with Tetragon policies active)"
+else
+  section "PHASE 1 – ATTACK (without Tetragon policies active)"
+fi
 # ─────────────────────────────────────────────────────────────────────────────
 info "Starting Tetragon event watcher in background (open a split terminal to watch it live)…"
 info ""
 info "  Run this in a second terminal:"
 echo -e "    ${BOLD}./scripts/watch-events.sh${RESET}"
-info "  (shows only the 'demo' namespace: EXEC = observed, BLOCKED = policy killed it)"
-echo ""
 pause
 
 bash "$DEMO_DIR/attack/attack.sh" "$NODE_IP"
@@ -89,7 +91,7 @@ bash "$DEMO_DIR/attack/attack.sh" "$NODE_IP"
 if ! $WITH_DEFENSE; then
   section "PHASE 2 – DEFENSE: Apply Tetragon TracingPolicies"
   # ─────────────────────────────────────────────────────────────────────────────
-  banner "Now we apply Tetragon policies and repeat the escape + persistence steps"
+  banner "Now we apply Tetragon policies and repeat the escape, persistence + exfiltration steps"
 
   info "Applying TracingPolicies…"
   kubectl apply -f "$DEMO_DIR/policies/"
@@ -127,15 +129,27 @@ if ! $WITH_DEFENSE; then
     echo -e "\n  ${YELLOW}(Check the Tetragon event stream for the process_kprobe event.)${RESET}"
   fi
   pause
+
+  # ── Re-run step 5 (sensitive host-file read) with policy active ────────────
+  section "RE-RUN Step 5 – Data Exfiltration (Tetragon policy active)"
+  info "Attempting to read /host/etc/shadow… Tetragon should SIGKILL the reader."
+  echo ""
+  echo -e "  ${RED}[ATTACK]${RESET} kubectl exec -n demo attacker -- sh -c 'cat /host/etc/shadow >/dev/null'"
+  READ_RESULT=$(kubectl exec -n demo attacker -- \
+    sh -c 'cat /host/etc/shadow >/dev/null' 2>&1)
+  READ_STATUS=$?
+  echo -e "  ${GREEN}[OUTPUT]${RESET} exit status: $READ_STATUS${READ_RESULT:+; $READ_RESULT}"
+  if [[ $READ_STATUS -eq 137 ]] || echo "$READ_RESULT" | grep -qi "killed\|signal 9"; then
+    echo -e "\n  ${GREEN}✔ Sensitive-file reader was killed; check the Tetragon event stream for the policy hit.${RESET}"
+  else
+    echo -e "\n  ${YELLOW}(Check the Tetragon event stream for the detect-sensitive-reads event.)${RESET}"
+  fi
+  pause
 fi
 
-# ─────────────────────────────────────────────────────────────────────────────
 section "TETRAGON EVENT STREAM – Show logged events"
 # ─────────────────────────────────────────────────────────────────────────────
-info "Policy hits (BLOCKED events from namespace 'demo'):"
-echo ""
-bash "$SCRIPT_DIR/watch-events.sh" --replay --hits | tail -20
-echo ""
+
 info "Enforcement counters kept in-kernel (NENFORCE = processes killed by the policy):"
 kubectl exec -n kube-system ds/tetragon -c tetragon -- tetra tracingpolicy list 2>/dev/null \
   | awk 'NR==1 {printf "  %-24s %-8s %s\n", "POLICY", "MODE", "KILLED"} NR>1 {printf "  %-24s %-8s %s\n", $2, $10, $12}' \
@@ -155,7 +169,7 @@ echo ""
 echo -e "${BOLD}What Tetragon detected / blocked:${RESET}"
 echo "  ✔ nsenter call → process_exec event + SIGKILL (in-kernel, before escape)"
 echo "  ✔ Write to /etc/kubernetes/manifests → process_kprobe event + SIGKILL"
-echo "  ✔ Reads of service-account tokens and /etc/shadow → SIGKILL"
+echo "  ✔ Read of /host/etc/shadow → process_kprobe event + SIGKILL"
 echo ""
 echo -e "${BOLD}What Tetragon CANNOT mitigate (risk residual):${RESET}"
 echo "  ✗ The initial RCE at the application layer (Tetragon sees the process"
